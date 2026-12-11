@@ -1,35 +1,39 @@
-import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.label.Label;
 import net.dv8tion.jda.api.components.selections.StringSelectMenu;
 import net.dv8tion.jda.api.components.textinput.TextInput;
 import net.dv8tion.jda.api.components.textinput.TextInputStyle;
-import net.dv8tion.jda.api.entities.Message;
-import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
-import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.events.session.SessionResumeEvent;
+import net.dv8tion.jda.api.events.session.SessionRecreateEvent;
+import net.dv8tion.jda.api.events.guild.member.GuildMemberRemoveEvent;
+import net.dv8tion.jda.api.requests.GatewayIntent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
 import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import net.dv8tion.jda.api.modals.Modal;
-import net.dv8tion.jda.api.requests.ErrorResponse;
 
+import java.nio.file.Path;
+import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -37,874 +41,485 @@ import java.util.concurrent.TimeUnit;
 
 public class Bot extends ListenerAdapter {
 
-    private final WeatherService weather = new WeatherService();
-
-    private final WeatherScheduler scheduler = new WeatherScheduler();
-
-    // Separate worker threads for blocking weather API requests.
-    private final ExecutorService weatherWorkers =
-            Executors.newFixedThreadPool(4);
-
-    // Only needed when multiple locations match a search.
-    private final Map<String, PendingForm> pendingForms =
-            new ConcurrentHashMap<>();
-
     private static final DateTimeFormatter TIME_FORMAT =
             DateTimeFormatter.ofPattern("h:mm a", Locale.US);
-
-    private static final String MODAL_PREFIX =
-            "form:weather-modal:";
-
+    private static final String MODAL_PREFIX = "form:weather-modal:";
     private static final int MAX_DELAY_MINUTES = 1440;
 
-    public static void main(String[] args) {
+    private final WeatherService weather;
+    private final WeatherScheduler scheduler;
+    private final ExecutorService weatherWorkers;
+    // Initialized when JDA is ready; shared across interaction threads.
+    private volatile NotificationService notifications;
+    private volatile SubscriptionService subscriptions;
+    private final SubscriptionStore store;
+    private final UnsubscribeFeedback feedback;
 
+    // Only needed when multiple locations match a search.
+    private final Map<String, PendingForm> pendingForms = new ConcurrentHashMap<>();
+
+    public Bot(WeatherService weather, WeatherScheduler scheduler,
+               ExecutorService weatherWorkers, SubscriptionStore store,
+               UnsubscribeFeedback feedback) {
+        this.weather = weather;
+        this.scheduler = scheduler;
+        this.weatherWorkers = weatherWorkers;
+        this.store = store;
+        this.feedback = feedback;
+    }
+
+    public static void main(String[] args) throws Exception {
         String token = System.getenv("TOKEN");
-
-        Bot bot = new Bot();
+        Path database = Path.of("weatherbuddy.db");
+        Bot bot = new Bot(new WeatherService(), new WeatherScheduler(),
+                Executors.newFixedThreadPool(4), new SubscriptionStore(database),
+                new UnsubscribeFeedback(database, UnsubscribeFeedback.MAX_FILES));
 
         JDABuilder.createDefault(token)
-                .addEventListeners(bot)
-                .build();
-
-        Runtime.getRuntime().addShutdownHook(
-                new Thread(() -> {
-                    bot.scheduler.shutdown();
-                    bot.weatherWorkers.shutdown();
-                })
-        );
+                .enableIntents(GatewayIntent.GUILD_MEMBERS)
+                .addEventListeners(bot).build();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            bot.scheduler.shutdown();
+            bot.weatherWorkers.shutdown();
+        }));
     }
 
     // ---------- Command Registration ----------
 
     @Override
     public void onReady(ReadyEvent event) {
+        if (subscriptions == null) {
+            notifications = new NotificationService(event.getJDA(), weather, weatherWorkers);
+            subscriptions = new SubscriptionService(event.getJDA(), store, scheduler, notifications);
+            subscriptions.start();
+        }
 
-        JDA jda = event.getJDA();
-
-        jda.updateCommands()
+        event.getJDA().updateCommands()
                 .addCommands(
-                        Commands.slash(
-                                "ping",
-                                "Replies with Pong!"
-                        ),
-
-                        Commands.slash(
-                                        "form",
-                                        "Configure your weather notifications"
-                                )
-                                .addOptions(
-                                        new OptionData(
-                                                OptionType.INTEGER,
-                                                "one-time",
-                                                "Send one weather DM after this many minutes",
-                                                false
-                                        )
-                                                .setMinValue(1)
-                                                .setMaxValue(MAX_DELAY_MINUTES)
-                                )
-                )
+                        Commands.slash("ping", "Replies with Pong!"),
+                        Commands.slash("weather", "Send a weather forecast using your subscription"),
+                        Commands.slash("unsubscribe", "Stop weather notifications"),
+                        Commands.slash("form", "Configure your weather notifications")
+                                .addOptions(new OptionData(OptionType.INTEGER, "one-time",
+                                        "Send one weather DM after this many minutes", false)
+                                        .setMinValue(1).setMaxValue(MAX_DELAY_MINUTES)))
                 .queue();
-
-        // Start the scheduler when Discord is ready.
-        scheduler.start(job -> {
-
-            sendWeatherDM(jda, job)
-                    .whenComplete((ignored, error) -> {
-
-                        if (error == null) {
-
-                            System.out.println(
-                                    "[Scheduler] Successfully delivered job "
-                                            + job.jobId()
-                            );
-
-                        } else {
-
-                            System.err.println(
-                                    "[Scheduler] Failed to deliver job "
-                                            + job.jobId()
-                                            + " to user "
-                                            + job.userId()
-                            );
-
-                            unwrapError(error).printStackTrace();
-                        }
-                    });
-        });
     }
 
     // ---------- Slash Commands ----------
 
     @Override
-    public void onSlashCommandInteraction(
-            SlashCommandInteractionEvent event) {
-
+    public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
         if (event.getName().equals("ping")) {
-
-            event.reply("Pong!")
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("Pong!").setEphemeral(true).queue();
             return;
         }
-
+        if (subscriptions == null) {
+            event.reply("WeatherBuddy is starting. Try again shortly.").setEphemeral(true).queue();
+            return;
+        }
+        if (event.getName().equals("weather")) {
+            handleWeather(event);
+            return;
+        }
+        if (event.getName().equals("unsubscribe")) {
+            TextInput reason = TextInput.create("reason", TextInputStyle.PARAGRAPH)
+                    .setPlaceholder("Tell us why you are unsubscribing (optional)")
+                    .setRequired(false).setMaxLength(4000).build();
+            Modal modal = Modal.create("unsubscribe:reason", "Unsubscribe from WeatherBuddy")
+                    .addComponents(Label.of("Reason (optional)", reason)).build();
+            event.replyModal(modal).queue();
+            return;
+        }
         if (!event.getName().equals("form")) {
             return;
         }
 
-        OptionMapping oneTimeOption =
-                event.getOption("one-time");
-
+        if (!event.isFromGuild()) {
+            event.reply("Run `/form` in a server with WeatherBuddy to subscribe.")
+                    .setEphemeral(true).queue();
+            return;
+        }
+        OptionMapping oneTimeOption = event.getOption("one-time");
         Instant dueAt = null;
-
-        // Calculate the requested delivery timestamp if the
-        // optional one-time parameter is present.
         if (oneTimeOption != null) {
-
             long delayMinutes = oneTimeOption.getAsLong();
-
-            if (delayMinutes < 1
-                    || delayMinutes > MAX_DELAY_MINUTES) {
-
-                event.reply(
-                                "The delay must be between 1 and "
-                                        + MAX_DELAY_MINUTES
-                                        + " minutes."
-                        )
-                        .setEphemeral(true)
-                        .queue();
-
+            if (delayMinutes < 1 || delayMinutes > MAX_DELAY_MINUTES) {
+                event.reply("The delay must be between 1 and " + MAX_DELAY_MINUTES + " minutes.")
+                        .setEphemeral(true).queue();
                 return;
             }
-
-            // The countdown starts when the slash command
-            // was invoked, not when the modal is submitted.
-            dueAt = event.getTimeCreated()
-                    .toInstant()
-                    .plus(delayMinutes, ChronoUnit.MINUTES);
+            // Count from the original command invocation, not modal submission.
+            dueAt = event.getTimeCreated().toInstant().plus(delayMinutes, ChronoUnit.MINUTES);
         }
+        event.replyModal(createWeatherModal(dueAt)).queue();
+    }
 
-        event.replyModal(createWeatherModal(dueAt))
-                .queue();
+    // ---------- On-Demand Weather ----------
+
+    private void handleWeather(SlashCommandInteractionEvent event) {
+        long userId = event.getUser().getIdLong();
+        event.deferReply(true).queue(hook -> weatherWorkers.execute(() -> {
+            subscriptions.sendOnDemand(userId).whenComplete((result, error) -> {
+                String message;
+                if (error != null) {
+                    Throwable cause = NotificationService.unwrapError(error);
+                    if (cause instanceof ErrorResponseException exception
+                            && exception.getErrorResponse() == ErrorResponse.CANNOT_SEND_TO_USER) {
+                        message = "Could not send you a DM. Check your Discord privacy settings.";
+                    } else if (cause instanceof CancellationException) {
+                        message = "Your subscription changed. Run `/weather` again if still subscribed.";
+                    } else {
+                        message = "Could not deliver your weather forecast right now. Try again shortly.";
+                        cause.printStackTrace();
+                    }
+                } else if (result == SubscriptionService.OnDemandResult.NO_SUBSCRIPTION) {
+                    message = "You need an active subscription. Run `/form` to subscribe.";
+                } else if (result == SubscriptionService.OnDemandResult.BUSY) {
+                    message = "A forecast is already being prepared for you. Try again shortly.";
+                } else {
+                    message = "Your weather forecast has been sent to your DMs! "
+                            + "Your regular notification schedule is unchanged.";
+                }
+                hook.editOriginal(message).queue();
+            });
+        }));
     }
 
     // ---------- Weather Configuration Modal ----------
 
     private Modal createWeatherModal(Instant dueAt) {
+        String modalId = MODAL_PREFIX + (dueAt == null ? "subscribe" : dueAt.toEpochMilli());
+        TextInput locationInput = TextInput.create("location", TextInputStyle.SHORT)
+                .setPlaceholder("Sacramento, CA or 95816")
+                .setMinLength(2).setMaxLength(100).setRequired(true).build();
 
-        // Store the requested delivery timestamp in the modal ID.
-        // "now" indicates immediate delivery.
-        String modalId = MODAL_PREFIX
-                + (dueAt == null
-                ? "now"
-                : dueAt.toEpochMilli());
-
-        // Location: city name or ZIP code.
-        TextInput locationInput = TextInput.create(
-                        "location",
-                        TextInputStyle.SHORT
-                )
-                .setPlaceholder("Sacramento, CA or 95814")
-                .setMinLength(2)
-                .setMaxLength(100)
-                .setRequired(true)
-                .build();
-
-        // Hours: 1 through 12.
-        StringSelectMenu.Builder hourBuilder =
-                StringSelectMenu.create("hour")
-                        .setPlaceholder("Choose an hour")
-                        .setRequired(true)
-                        .setRequiredRange(1, 1);
-
-        for (int i = 1; i <= 12; i++) {
-
-            hourBuilder.addOption(
-                    String.valueOf(i),
-                    String.valueOf(i)
-            );
+        StringSelectMenu.Builder hourBuilder = StringSelectMenu.create("hour")
+                .setPlaceholder("Choose an hour").setRequired(true).setRequiredRange(1, 1);
+        // Display 12-hour labels, but store the hour in 24-hour format.
+        for (int i = 0; i < 24; i++) {
+            int displayHour = i % 12;
+            if (displayHour == 0) {
+                displayHour = 12;
+            }
+            String period = i < 12 ? "AM" : "PM";
+            hourBuilder.addOption(displayHour + " " + period, String.valueOf(i));
         }
+        StringSelectMenu hourMenu = hourBuilder.setDefaultValues("7").build();
+        StringSelectMenu minuteMenu = StringSelectMenu.create("minute")
+                .setPlaceholder("Choose minutes").setRequired(true).setRequiredRange(1, 1)
+                .addOption("00", "00").addOption("15", "15")
+                .addOption("30", "30").addOption("45", "45")
+                .setDefaultValues("00").build();
+        StringSelectMenu unitsMenu = StringSelectMenu.create("units")
+                .setPlaceholder("Choose temperature units").setRequired(true).setRequiredRange(1, 1)
+                .addOption("Fahrenheit (\u00b0F)", "\u00b0F")
+                .addOption("Celsius (\u00b0C)", "\u00b0C").setDefaultValues("\u00b0F").build();
 
-        StringSelectMenu hourMenu = hourBuilder
-                .setDefaultValues("7")
+        StringSelectMenu daysMenu = StringSelectMenu.create("days")
+                .setPlaceholder("Choose notification days")
+                .setRequired(true).setRequiredRange(1, 7)
+                .addOption("Mon", "MONDAY")
+                .addOption("Tue", "TUESDAY")
+                .addOption("Wed", "WEDNESDAY")
+                .addOption("Thu", "THURSDAY")
+                .addOption("Fri", "FRIDAY")
+                .addOption("Sat", "SATURDAY")
+                .addOption("Sun", "SUNDAY")
+                .setDefaultValues("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY",
+                        "FRIDAY")
                 .build();
 
-        // Minutes: 15-minute increments.
-        StringSelectMenu minuteMenu =
-                StringSelectMenu.create("minute")
-                        .setPlaceholder("Choose minutes")
-                        .setRequired(true)
-                        .setRequiredRange(1, 1)
-                        .addOption("00", "00")
-                        .addOption("15", "15")
-                        .addOption("30", "30")
-                        .addOption("45", "45")
-                        .setDefaultValues("00")
-                        .build();
-
-        // AM / PM.
-        StringSelectMenu periodMenu =
-                StringSelectMenu.create("period")
-                        .setPlaceholder("Choose AM or PM")
-                        .setRequired(true)
-                        .setRequiredRange(1, 1)
-                        .addOption("AM", "AM")
-                        .addOption("PM", "PM")
-                        .setDefaultValues("AM")
-                        .build();
-
-        // Temperature units.
-        StringSelectMenu unitsMenu =
-                StringSelectMenu.create("units")
-                        .setPlaceholder("Choose temperature units")
-                        .setRequired(true)
-                        .setRequiredRange(1, 1)
-                        .addOption("Fahrenheit (\u00b0F)", "\u00b0F")
-                        .addOption("Celsius (\u00b0C)", "\u00b0C")
-                        .setDefaultValues("\u00b0F")
-                        .build();
-
-        String title = dueAt == null
-                ? "Weather Notification Setup"
-                : "One-Time Weather Notification";
-
-        // Discord allows five top-level modal components.
-        return Modal.create(modalId, title)
-                .addComponents(
-                        Label.of("City or ZIP Code", locationInput),
-                        Label.of("Hour", hourMenu),
-                        Label.of("Minutes", minuteMenu),
-                        Label.of("AM / PM", periodMenu),
-                        Label.of("Temperature Units", unitsMenu)
-                )
-                .build();
+        String title = dueAt == null ? "Weather Notification Setup" : "One-Time Weather Notification";
+        return Modal.create(modalId, title).addComponents(
+                Label.of("City or ZIP Code", locationInput),
+                Label.of("Hour", hourMenu), Label.of("Minutes", minuteMenu),
+                Label.of("Temperature Units", unitsMenu),
+                Label.of("Notification Days", daysMenu)).build();
     }
 
     // ---------- Modal Submission ----------
 
     @Override
     public void onModalInteraction(ModalInteractionEvent event) {
-
         String modalId = event.getModalId();
-
+        if (subscriptions == null) {
+            event.reply("WeatherBuddy is starting. Try again shortly.").setEphemeral(true).queue();
+            return;
+        }
+        if (modalId.equals("unsubscribe:reason")) {
+            handleUnsubscribe(event);
+            return;
+        }
         if (!modalId.startsWith(MODAL_PREFIX)) {
             return;
         }
 
-        // Recover the requested delivery timestamp.
-        String deliveryValue =
-                modalId.substring(MODAL_PREFIX.length());
-
+        if (!event.isFromGuild()) {
+            event.reply("Run `/form` in a server with WeatherBuddy.").setEphemeral(true).queue();
+            return;
+        }
+        long guildId = event.getGuild().getIdLong();
+        String deliveryValue = modalId.substring(MODAL_PREFIX.length());
         Instant dueAt;
-
         try {
-
-            dueAt = deliveryValue.equals("now")
-                    ? null
-                    : Instant.ofEpochMilli(
-                    Long.parseLong(deliveryValue)
-            );
-
+            dueAt = deliveryValue.equals("subscribe") ? null
+                    : Instant.ofEpochMilli(Long.parseLong(deliveryValue));
         } catch (Exception e) {
-
-            event.reply(
-                            "Invalid notification time. "
-                                    + "Run `/form` again."
-                    )
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("Invalid notification time. Run `/form` again.").setEphemeral(true).queue();
             return;
         }
 
-        String locationQuery = event.getValue("location")
-                .getAsString()
-                .trim();
+        String locationQuery = event.getValue("location").getAsString().trim();
+        int hour = Integer.parseInt(event.getValue("hour").getAsStringList().get(0));
+        int minute = Integer.parseInt(event.getValue("minute").getAsStringList().get(0));
+        String units = event.getValue("units").getAsStringList().get(0);
+        List<DayOfWeek> notificationDays = new ArrayList<>();
+        for (String day : event.getValue("days").getAsStringList()) {
+            notificationDays.add(DayOfWeek.valueOf(day));
+        }
+        if (notificationDays.isEmpty()) {
+            event.reply("Please choose at least one notification day.")
+                    .setEphemeral(true).queue();
+            return;
+        }
 
-        int hour = Integer.parseInt(
-                event.getValue("hour")
-                        .getAsStringList()
-                        .get(0)
-        );
-
-        int minute = Integer.parseInt(
-                event.getValue("minute")
-                        .getAsStringList()
-                        .get(0)
-        );
-
-        String period = event.getValue("period")
-                .getAsStringList()
-                .get(0);
-
-        String units = event.getValue("units")
-                .getAsStringList()
-                .get(0);
-
-        // Validate location input.
         if (locationQuery.length() < 2) {
-
-            event.reply("Please enter a city or ZIP code.")
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("Please enter a city or ZIP code.").setEphemeral(true).queue();
+            return;
+        }
+        if (locationQuery.matches("[0-9]+") && !locationQuery.matches("[0-9]{5}")) {
+            event.reply("Please enter a valid five-digit ZIP code.").setEphemeral(true).queue();
             return;
         }
 
-        // Entirely numeric inputs must be five-digit ZIP codes.
-        if (locationQuery.matches("[0-9]+")
-                && !locationQuery.matches("[0-9]{5}")) {
-
-            event.reply(
-                            "Please enter a valid five-digit ZIP code."
-                    )
-                    .setEphemeral(true)
-                    .queue();
-
-            return;
-        }
-
-        // Convert 12-hour input into Java LocalTime.
-        int hour24 = (hour % 12)
-                + (period.equals("PM") ? 12 : 0);
-
-        LocalTime notificationTime =
-                LocalTime.of(hour24, minute);
-
+        // The hour dropdown already stores a 24-hour value.
+        LocalTime notificationTime = LocalTime.of(hour, minute);
         long userId = event.getUser().getIdLong();
-
         long jobId = event.getIdLong();
-
-        String searchId =
-                "form:location:" + event.getId();
-
-        JDA jda = event.getJDA();
+        String searchId = "form:location:" + event.getId();
 
         // Acknowledge before making HTTP requests.
         event.deferReply(true).queue(hook -> {
-
-            CompletableFuture.runAsync(() -> {
-
-                try {
-
-                    List<WeatherService.Location> locations =
-                            weather.searchLocations(locationQuery);
-
-                    // No locations found.
-                    if (locations.isEmpty()) {
-
-                        hook.editOriginal(
-                                "Couldn't find a matching US location.\n\n"
-                                        + "Try entering a city and state "
-                                        + "or a five-digit ZIP code.\n"
-                                        + "Run `/form` to try again."
-                        ).queue();
-
-                        return;
-                    }
-
-                    PendingForm pending = new PendingForm(
-                            jobId,
-                            userId,
-                            List.copyOf(locations),
-                            notificationTime,
-                            units,
-                            dueAt
-                    );
-
-                    // Exactly one matching location.
-                    if (locations.size() == 1) {
-
-                        finishForm(
-                                hook,
-                                jda,
-                                pending,
-                                locations.get(0)
-                        );
-
-                        return;
-                    }
-
-                    // Multiple matching locations.
-                    showLocationChoices(
-                            hook,
-                            searchId,
-                            pending
-                    );
-
-                } catch (Exception e) {
-
-                    if (e instanceof InterruptedException) {
-                        Thread.currentThread().interrupt();
-                    }
-
-                    hook.editOriginal(
-                            "Couldn't look up your location right now. "
-                                    + "Run `/form` to try again."
-                    ).queue();
-
-                    e.printStackTrace();
-                }
-
-            }, weatherWorkers);
+            weatherWorkers.execute(() -> resolveLocation(hook, searchId,
+                    locationQuery, jobId, userId, guildId, notificationTime, notificationDays, units, dueAt));
         });
+    }
+
+    private void resolveLocation(InteractionHook hook, String searchId,
+                                 String locationQuery, long jobId, long userId, long guildId,
+                                 LocalTime notificationTime, List<DayOfWeek> notificationDays,
+                                 String units, Instant dueAt) {
+        try {
+            List<Location> locations = weather.searchLocations(locationQuery);
+            if (locations.isEmpty()) {
+                hook.editOriginal("Couldn't find a matching US location.\n\n"
+                        + "Try entering a city and state or a five-digit ZIP code.\n"
+                        + "Run `/form` to try again.").queue();
+                return;
+            }
+
+            PendingForm pending = new PendingForm(jobId, userId, guildId, List.copyOf(locations),
+                    notificationTime, List.copyOf(notificationDays), units, dueAt);
+            if (locations.size() == 1) {
+                finishForm(hook, pending, locations.get(0));
+            } else {
+                showLocationChoices(hook, searchId, pending);
+            }
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            hook.editOriginal("Couldn't look up your location right now. Run `/form` to try again.")
+                    .queue();
+            e.printStackTrace();
+        }
     }
 
     // ---------- Location Selection ----------
 
-    private void showLocationChoices(
-            InteractionHook hook,
-            String searchId,
-            PendingForm pending) {
-
+    private void showLocationChoices(InteractionHook hook, String searchId, PendingForm pending) {
         pendingForms.put(searchId, pending);
+        CompletableFuture.delayedExecutor(15, TimeUnit.MINUTES)
+                .execute(() -> pendingForms.remove(searchId, pending));
 
-        // Expire unused location selections after 15 minutes.
-        CompletableFuture.delayedExecutor(
-                15,
-                TimeUnit.MINUTES
-        ).execute(() -> pendingForms.remove(searchId, pending));
-
-        StringSelectMenu.Builder locationMenu =
-                StringSelectMenu.create(searchId)
-                        .setPlaceholder("Choose your location")
-                        .setRequiredRange(1, 1);
-
+        StringSelectMenu.Builder locationMenu = StringSelectMenu.create(searchId)
+                .setPlaceholder("Choose your location").setRequiredRange(1, 1);
         for (int i = 0; i < pending.locations().size(); i++) {
-
-            WeatherService.Location location =
-                    pending.locations().get(i);
-
+            Location location = pending.locations().get(i);
             String label = location.name();
-
-            // Include county when available to help
-            // distinguish similarly named locations.
             if (!location.county().isBlank()) {
-
                 label += " (" + location.county() + ")";
             }
-
-            // Discord limits option labels to 100 characters.
             if (label.length() > 100) {
-
                 label = label.substring(0, 97) + "...";
             }
-
-            locationMenu.addOption(
-                    label,
-                    String.valueOf(i)
-            );
+            locationMenu.addOption(label, String.valueOf(i));
         }
-
-        String message =
-                "**Multiple locations found**\n\n"
-                        + "Please select the correct location below.\n\n"
-                        + "**Daily time preference:** "
-                        + pending.notificationTime().format(TIME_FORMAT)
-                        + "\n"
-                        + "**Temperature units:** "
-                        + pending.units();
-
+        String message = "**Multiple locations found**\n\n"
+                + "Please select the correct location below.\n\n"
+                + "**Time preference:** " + pending.notificationTime().format(TIME_FORMAT)
+                + "\n**Notification days:** " + WeatherJob.formatDays(pending.notificationDays())
+                + "\n**Temperature units:** " + pending.units();
         if (pending.dueAt() != null) {
-
-            message += "\n**One-time delivery:** "
-                    + discordTimestamp(pending.dueAt(), "F");
+            message += "\n**One-time delivery:** " + discordTimestamp(pending.dueAt(), "F");
         }
-
-        hook.editOriginal(message)
-                .setComponents(
-                        ActionRow.of(locationMenu.build())
-                )
-                .queue(
-                        ignored -> {},
-                        error -> {
-
-                            pendingForms.remove(searchId, pending);
-
-                            error.printStackTrace();
-                        }
-                );
+        hook.editOriginal(message).setComponents(ActionRow.of(locationMenu.build()))
+                .queue(ignored -> {}, error -> {
+                    pendingForms.remove(searchId, pending);
+                    error.printStackTrace();
+                });
     }
 
-    // ---------- Location Dropdown Interaction ----------
-
     @Override
-    public void onStringSelectInteraction(
-            StringSelectInteractionEvent event) {
-
+    public void onStringSelectInteraction(StringSelectInteractionEvent event) {
         String componentId = event.getComponentId();
-
         if (!componentId.startsWith("form:location:")) {
             return;
         }
 
         PendingForm pending = pendingForms.get(componentId);
-
         if (pending == null) {
-
-            event.reply(
-                            "This location selection has expired. "
-                                    + "Run `/form` to start again."
-                    )
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("This location selection has expired. Run `/form` to start again.")
+                    .setEphemeral(true).queue();
             return;
         }
-
-        // Verify that the form belongs to this user.
         if (pending.userId() != event.getUser().getIdLong()) {
-
-            event.reply("This form belongs to another user.")
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("This form belongs to another user.").setEphemeral(true).queue();
             return;
         }
-
         int selectedIndex;
-
         try {
-
-            selectedIndex = Integer.parseInt(
-                    event.getValues().get(0)
-            );
-
+            selectedIndex = Integer.parseInt(event.getValues().get(0));
         } catch (NumberFormatException e) {
-
-            event.reply("Invalid location selection.")
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("Invalid location selection.").setEphemeral(true).queue();
             return;
         }
-
-        if (selectedIndex < 0
-                || selectedIndex >= pending.locations().size()) {
-
-            event.reply("Invalid location selection.")
-                    .setEphemeral(true)
-                    .queue();
-
+        if (selectedIndex < 0 || selectedIndex >= pending.locations().size()) {
+            event.reply("Invalid location selection.").setEphemeral(true).queue();
             return;
         }
-
-        // Prevent duplicate submissions.
         if (!pendingForms.remove(componentId, pending)) {
-
-            event.reply(
-                            "This form has already been submitted."
-                    )
-                    .setEphemeral(true)
-                    .queue();
-
+            event.reply("This form has already been submitted.").setEphemeral(true).queue();
             return;
         }
-
-        WeatherService.Location selectedLocation =
-                pending.locations().get(selectedIndex);
-
-        event.deferEdit().queue(hook -> {
-
-            finishForm(
-                    hook,
-                    event.getJDA(),
-                    pending,
-                    selectedLocation
-            );
-        });
+        Location selectedLocation = pending.locations().get(selectedIndex);
+        event.deferEdit().queue(hook -> finishForm(hook, pending, selectedLocation));
     }
 
     // ---------- Complete Form ----------
 
-    private void finishForm(
-            InteractionHook hook,
-            JDA jda,
-            PendingForm pending,
-            WeatherService.Location location) {
-
-        // Both immediate and scheduled notifications
-        // use the same job data structure.
-        WeatherScheduler.Job job =
-                new WeatherScheduler.Job(
-                        pending.jobId(),
-                        pending.userId(),
-                        location,
-                        pending.notificationTime(),
-                        pending.units(),
-                        pending.dueAt() == null
-                                ? Instant.now()
-                                : pending.dueAt()
-                );
-
-        // No one-time parameter:
-        // retain the existing immediate delivery behavior.
-        if (pending.dueAt() == null) {
-
-            hook.editOriginal(
-                            "Retrieving your weather forecast..."
-                    )
-                    .setComponents()
-                    .queue();
-
-            sendWeatherDM(jda, job)
-                    .whenComplete((ignored, error) -> {
-
-                        if (error == null) {
-
-                            hook.editOriginal(
-                                            "\u2705 Your weather forecast "
-                                                    + "has been sent to your DMs!"
-                                    )
-                                    .setComponents()
-                                    .queue();
-
-                        } else {
-
-                            handleDMFailure(hook, error);
-                        }
-                    });
-
-            return;
-        }
-
-        // One-time parameter:
-        // add the job to the scheduler instead of sending now.
-        scheduler.schedule(job);
-
-        String deliveryTime;
-
-        if (job.dueAt().isAfter(Instant.now())) {
-
-            deliveryTime =
-                    discordTimestamp(job.dueAt(), "F")
-                            + "\n"
-                            + discordTimestamp(job.dueAt(), "R");
-
-        } else {
-
-            deliveryTime =
-                    "As soon as possible "
-                            + "(the requested time has already passed)";
-        }
-
-        String message =
-                "\u2705 **Weather Notification Scheduled**\n\n"
-                        + "**Location:** "
-                        + formatLocation(location) + "\n"
-                        + "**Delivery:** "
-                        + deliveryTime + "\n"
-                        + "**Temperature units:** "
-                        + pending.units() + "\n\n"
-                        + "Your weather forecast will be sent "
-                        + "directly to your DMs.\n\n"
-                        + "*This is a one-time notification.*";
-
-        hook.editOriginal(message)
-                .setComponents()
-                .queue();
+    private void finishForm(InteractionHook hook, PendingForm pending, Location location) {
+        // Recheck membership before saving or scheduling a new request.
+        subscriptions.isMember(pending.userId(), pending.guildId(), pending.jobId()).whenComplete((member, error) -> {
+            if (error != null || !member) {
+                hook.editOriginal("Could not confirm your server membership. Run `/form` again.")
+                        .setComponents().queue();
+                return;
+            }
+            try {
+                Instant dueAt = pending.dueAt();
+                boolean recurring = dueAt == null;
+                if (recurring) {
+                    dueAt = WeatherScheduler.nextDelivery(Instant.now(), pending.notificationTime(),
+                            pending.notificationDays(), location.timezone());
+                }
+                WeatherJob job = new WeatherJob(pending.jobId(), pending.userId(), pending.guildId(),
+                        location, pending.notificationTime(), pending.notificationDays(), pending.units(), dueAt);
+                boolean saved = recurring ? subscriptions.subscribe(job) : subscriptions.scheduleTest(job);
+                if (!saved) {
+                    hook.editOriginal("This request is no longer active. Run `/form` again.")
+                            .setComponents().queue();
+                    return;
+                }
+                String message = recurring ? "**WeatherBuddy subscription saved!**" : "**One-time test scheduled!**";
+                message += "\n\n**Location:** " + location.displayName()
+                        + "\n**Timezone:** " + location.timezone()
+                        + "\n**Time preference:** " + job.notificationTime().format(TIME_FORMAT)
+                        + "\n**Notification days:** " + job.daysLabel()
+                        + "\n**Temperature units:** " + job.units()
+                        + "\n**Next delivery:** " + discordTimestamp(dueAt, "F")
+                        + " (" + discordTimestamp(dueAt, "R") + ")";
+                if (recurring) {
+                    message += "\n\nYour forecasts will be sent by DM. Run `/weather` for an immediate forecast, `/form` to update your subscription "
+                            + "or `/unsubscribe` to stop notifications.";
+                } else {
+                    message += "\n\n*This test does not change your recurring subscription or selected days.*";
+                }
+                hook.editOriginal(message).setComponents().queue();
+            } catch (Exception e) {
+                e.printStackTrace();
+                hook.editOriginal("Could not save your settings. Check the location and try again.")
+                        .setComponents().queue();
+            }
+        });
     }
 
-    // ---------- Discord Timestamp Formatting ----------
+    // ---------- Unsubscribe ----------
 
-    private static String discordTimestamp(
-            Instant time,
-            String style) {
-
-        return "<t:"
-                + time.getEpochSecond()
-                + ":"
-                + style
-                + ">";
+    private void handleUnsubscribe(ModalInteractionEvent event) {
+        long userId = event.getUser().getIdLong();
+        String displayName = event.getMember() == null ? event.getUser().getEffectiveName()
+                : event.getMember().getEffectiveName();
+        String reason = event.getValue("reason") == null ? "" : event.getValue("reason").getAsString();
+        Instant time = event.getTimeCreated().toInstant();
+        event.deferReply(true).queue(hook -> weatherWorkers.execute(() -> {
+            try {
+                boolean removed = subscriptions.unsubscribe(userId);
+                if (!removed) {
+                    hook.editOriginal("You have no active subscription. Pending one-time tests were canceled.").queue();
+                    return;
+                }
+                String confirmation = "You have been unsubscribed from WeatherBuddy. "
+                        + "Run `/form` if you would like to subscribe again.";
+                try {
+                    feedback.save(displayName, time, reason);
+                } catch (Exception e) {
+                    // Feedback is optional; a disk error must never undo the unsubscribe.
+                    e.printStackTrace();
+                    confirmation += " Your feedback could not be saved.";
+                }
+                hook.editOriginal(confirmation).queue();
+                notifications.sendDM(userId, "You have been unsubscribed from WeatherBuddy. "
+                                + "You will no longer receive scheduled weather notifications.")
+                        .whenComplete((message, error) -> {
+                            if (error != null) {
+                                System.err.println("Could not send unsubscribe DM to " + userId);
+                            }
+                        });
+            } catch (Exception e) {
+                e.printStackTrace();
+                hook.editOriginal("Could not unsubscribe right now. Please try again.").queue();
+            }
+        }));
     }
 
-    // ---------- Location Formatting ----------
-
-    private static String formatLocation(
-            WeatherService.Location location) {
-
-        String name = location.name();
-
-        if (location.zipCode() != null) {
-
-            name += " (" + location.zipCode() + ")";
-        }
-
-        return name;
-    }
-
-    // ---------- Weather DM Delivery ----------
-
-    // Independent of Discord interaction hooks.
-    // Can be called by a command or by the scheduler.
-    private CompletableFuture<Void> sendWeatherDM(
-            JDA jda,
-            WeatherScheduler.Job job) {
-
-        // Retrieve fresh weather only when delivery is requested.
-        return CompletableFuture.supplyAsync(() -> {
-
-                    try {
-
-                        WeatherService.Forecast forecast =
-                                weather.getForecast(job.location());
-
-                        return "\u2600\uFE0F **Your Daily Weather Forecast**\n\n"
-                                + "**Location:** "
-                                + formatLocation(job.location()) + "\n"
-                                + "**Daily time preference:** "
-                                + job.notificationTime().format(TIME_FORMAT)
-                                + "\n"
-                                + "**Timezone:** "
-                                + job.location().timezone() + "\n"
-                                + "**Temperature units:** "
-                                + job.units() + "\n\n"
-                                + WeatherService.format(
-                                forecast,
-                                job.units(),
-                                job.location().name()
-                        )
-                                + "\n\n"
-                                + "*Daily recurring notifications "
-                                + "are not enabled yet.*";
-
-                    } catch (InterruptedException e) {
-
-                        Thread.currentThread().interrupt();
-
-                        throw new CompletionException(e);
-
-                    } catch (Exception e) {
-
-                        throw new CompletionException(e);
-                    }
-
-                }, weatherWorkers)
-
-                // Retrieve the Discord user by their stored ID.
-                // No active interaction event is required.
-                .thenCompose(message ->
-
-                        jda.retrieveUserById(job.userId())
-                                .flatMap(User::openPrivateChannel)
-                                .flatMap(
-                                        channel -> channel.sendMessage(message)
-                                )
-                                .submit()
-                )
-
-                // Delete previous DMs only after the new one
-                // has been sent successfully.
-                .thenAccept(this::deletePreviousDMs);
-    }
-
-    // ---------- Previous DM Cleanup ----------
-
-    private void deletePreviousDMs(Message newMessage) {
-
-        long botId = newMessage.getJDA()
-                .getSelfUser()
-                .getIdLong();
-
-        try {
-
-            newMessage.getChannel()
-                    .getIterableHistory()
-                    .cache(false)
-                    .forEachAsync(oldMessage -> {
-
-                        boolean sentByBot =
-                                oldMessage.getAuthor().getIdLong()
-                                        == botId;
-
-                        boolean olderMessage =
-                                Long.compareUnsigned(
-                                        oldMessage.getIdLong(),
-                                        newMessage.getIdLong()
-                                ) < 0;
-
-                        // Only delete older messages sent by the bot.
-                        // Never delete the new forecast or user messages.
-                        if (sentByBot && olderMessage) {
-
-                            oldMessage.delete().queue(
-                                    ignored -> {},
-                                    Throwable::printStackTrace
-                            );
-                        }
-
-                        return true;
-                    })
-                    .exceptionally(error -> {
-
-                        error.printStackTrace();
-
-                        return null;
-                    });
-
-        } catch (Exception e) {
-
-            // Cleanup failure should not mark a successfully
-            // delivered weather message as failed.
-            e.printStackTrace();
+    @Override
+    public void onSessionResume(SessionResumeEvent event) {
+        if (subscriptions != null) {
+            subscriptions.requestMembershipCheck();
         }
     }
 
-    // ---------- Error Unwrapping ----------
-
-    private static Throwable unwrapError(Throwable error) {
-
-        while (error instanceof CompletionException
-                && error.getCause() != null) {
-
-            error = error.getCause();
+    @Override
+    public void onSessionRecreate(SessionRecreateEvent event) {
+        if (subscriptions != null) {
+            subscriptions.requestMembershipCheck();
         }
-
-        return error;
     }
 
-    // ---------- Immediate DM Error Handling ----------
-
-    private void handleDMFailure(
-            InteractionHook hook,
-            Throwable error) {
-
-        Throwable cause = unwrapError(error);
-
-        String message;
-
-        if (cause instanceof ErrorResponseException exception
-                && exception.getErrorResponse()
-                == ErrorResponse.CANNOT_SEND_TO_USER) {
-
-            message = "\u274C **Unable to send you a DM.**\n\n"
-                    + "Please make sure your Discord privacy settings "
-                    + "allow direct messages from members of this server "
-                    + "and that the bot is not blocked.\n\n"
-                    + "Run `/form` again after updating your settings.";
-
-        } else {
-
-            message = "\u274C **Couldn't deliver your weather forecast.**\n\n"
-                    + "Run `/form` to try again.";
-
-            cause.printStackTrace();
+    @Override
+    public void onGuildMemberRemove(GuildMemberRemoveEvent event) {
+        if (subscriptions != null) {
+            subscriptions.memberRemoved(event.getUser().getIdLong(), event.getGuild().getIdLong());
         }
-
-        hook.editOriginal(message)
-                .setComponents()
-                .queue();
     }
 
-    // ---------- Pending Form Data ----------
+    private static String discordTimestamp(Instant time, String style) {
+        return "<t:" + time.getEpochSecond() + ":" + style + ">";
+    }
 
-    private record PendingForm(
-            long jobId,
-            long userId,
-            List<WeatherService.Location> locations,
-            LocalTime notificationTime,
-            String units,
-            Instant dueAt
-    ) {}
+    private record PendingForm(long jobId, long userId, long guildId, List<Location> locations,
+                               LocalTime notificationTime, List<DayOfWeek> notificationDays,
+                               String units, Instant dueAt) {}
 }

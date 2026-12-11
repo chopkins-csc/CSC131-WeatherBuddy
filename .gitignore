@@ -3,7 +3,6 @@ out/
 !**/src/main/**/out/
 !**/src/test/**/out/
 .kotlin
-.idea/
 
 ### Eclipse ###
 .apt_generated
@@ -30,5 +29,11 @@ bin/
 ### Mac OS ###
 .DS_Store
 
-## Custom ##
-/target/
+# SQLite database
+weatherbuddy.db
+weatherbuddy.db-wal
+weatherbuddy.db-shm
+weatherbuddy.db-journal
+
+# Unsubscribe feedback
+unsub/
